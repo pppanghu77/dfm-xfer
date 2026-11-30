@@ -1,0 +1,23 @@
+#!/bin/bash
+set -u
+echo "===== gvfs 是否编入 MTP 跳过 $(date '+%F %T') ====="
+. /etc/os-release 2>/dev/null; echo "系统: ${PRETTY_NAME:-?}  内核: $(uname -r)"
+echo "gvfs: $(dpkg -l gvfs 2>/dev/null | awk '/^ii/{print $3}')"
+echo "libmtp: $(dpkg -l libmtp9 libmtp-common 2>/dev/null | awk '/^ii/{printf "%s ",$3}')"
+echo
+b=""
+for c in /usr/lib/gvfs/gvfs-gphoto2-volume-monitor /usr/libexec/gvfs-gphoto2-volume-monitor; do
+  [ -e "$c" ] && { b="$c"; break; }
+done
+echo "binary: ${b:-未找到}"
+if [ -n "$b" ]; then
+  echo "MTP跳过字符串 : $(strings "$b" | grep -c 'ignoring device, is MTP')"
+  echo "ID_MTP_DEVICE : $(strings "$b" | grep -c 'ID_MTP_DEVICE')"
+  echo "ID_GPHOTO2    : $(strings "$b" | grep -c 'ID_GPHOTO2')"
+  echo "HAVE_LIBMTP 痕迹(未命中为正常):"
+  strings "$b" | grep -E "libmtp|LIBMTP" | head -3 | sed 's/^/  /'
+  echo "链接的库:"
+  ldd "$b" 2>/dev/null | grep -iE "mtp|gphoto|usb" | sed 's/^/  /'
+fi
+echo
+echo "===== END ====="
