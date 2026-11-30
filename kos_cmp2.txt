@@ -1,0 +1,53 @@
+#!/bin/bash
+set -u
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+echo "======== KOS 补充采集 $(date '+%F %T') ========"
+echo "--- 1) 用户日志是否可读"
+journalctl --user -b 0 --no-pager 2>/dev/null | wc -l
+echo
+echo "--- 2) 正在跑的 gvfs 进程"
+pgrep -af gvfsd 2>/dev/null | head -8
+echo
+echo "--- 3) gvfs 相关 user unit 状态"
+systemctl --user list-units 'gvfs*' --all --no-pager 2>/dev/null | head -12
+echo
+echo "--- 4) 当前会话里已注册的 vfs 名字"
+gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus --method org.freedesktop.DBus.ListNames 2>/dev/null | tr ',' '\n' | grep -i "gtk.vfs" | head -10
+echo
+echo "--- 5) 实测创建 GVolumeMonitor 的耗时（关键）"
+python3 - <<'PY' 2>&1 | tail -5
+import time
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio
+    t = time.time()
+    m = Gio.VolumeMonitor.get()
+    print("GVolumeMonitor 创建耗时: %.3f s" % (time.time() - t))
+    print("mounts=%d volumes=%d" % (len(m.get_mounts()), len(m.get_volumes())))
+except Exception as e:
+    print("python-gi 不可用:", e)
+PY
+echo
+echo "--- 6) 这次创建后 gphoto2 后端有没有被激活"
+for i in 1 2 3 4 5 6 7 8; do
+  out=$(journalctl --user -b 0 -u gvfs-gphoto2-volume-monitor.service -o short-iso --no-pager 2>/dev/null)
+  st=$(printf '%s\n' "$out" | grep -m1 "Starting" | awk '{print $1}')
+  en=$(printf '%s\n' "$out" | grep -m1 "Started"  | awk '{print $1}')
+  if [ -n "${st:-}" ] && [ -n "${en:-}" ]; then
+    echo "gphoto2 后端: $(( $(date -d "$en" +%s) - $(date -d "$st" +%s) ))s  ($st)"
+    break
+  fi
+  sleep 1
+done
+[ -z "${st:-}" ] && echo "gphoto2 后端: 本次未激活（unit 无记录）"
+echo
+echo "--- 7) 手机属性（再确认一次）"
+for d in /sys/bus/usb/devices/*/; do
+  v=$(cat "$d/idVendor" 2>/dev/null); [ -z "$v" ] && continue
+  case "$v" in 0bda|1d6b|05e3|1c4f|046d|13d3|31b2) continue;; esac
+  printf "%-10s %s:%s  " "$(basename "$d")" "$v" "$(cat "$d/idProduct" 2>/dev/null)"
+  udevadm info -q property -p "$d" 2>/dev/null | grep -E "^(ID_MODEL|ID_GPHOTO2|ID_MTP_DEVICE|ID_USB_INTERFACES)=" | tr '\n' ' '; echo
+done
+echo "======== END ========"
