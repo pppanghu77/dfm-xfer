@@ -1,0 +1,54 @@
+#!/bin/bash
+set -u
+D="$HOME/gphoto2-traces"
+U=gvfs-gphoto2-volume-monitor.service
+W="$HOME/.local/bin/gphoto2-trace.sh"
+C="$HOME/.config/systemd/user/${U}.d/zz-trace.conf"
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+
+# --- 首次运行：安装（带 udev 快照） ---
+if ! grep -q "udev-" "$W" 2>/dev/null; then
+  command -v strace >/dev/null || { echo "请先装 strace"; sudo apt-get install -y strace || exit 1; }
+  mkdir -p "$D" "$HOME/.local/bin" "$(dirname "$C")"
+  cat > "$W" <<'INNER'
+#!/bin/sh
+D="$HOME/gphoto2-traces"; mkdir -p "$D"
+TS=$(date +%Y%m%d-%H%M%S)
+{
+  for d in /sys/bus/usb/devices/*/; do
+    [ -f "$d/idVendor" ] || continue
+    echo "== $(basename "$d") $(cat "$d/idVendor" 2>/dev/null):$(cat "$d/idProduct" 2>/dev/null)"
+    udevadm info -q property -p "$d" 2>/dev/null | grep -E "^(ID_MODEL|ID_SERIAL|ID_USB_INTERFACES|ID_GPHOTO2|ID_MTP_DEVICE|ID_MEDIA_PLAYER|BUSNUM|DEVNUM|DEVTYPE)="
+  done
+} > "$D/udev-$TS.txt"
+exec /usr/bin/strace -f -y -tt -T -s 200 -o "$D/$TS.trace" /usr/lib/gvfs/gvfs-gphoto2-volume-monitor
+INNER
+  chmod +x "$W"
+  printf '[Service]\nExecStart=\nExecStart=%%h/.local/bin/gphoto2-trace.sh\nEnvironment=G_MESSAGES_DEBUG=all\n' > "$C"
+  systemctl --user daemon-reload
+  echo "已安装：之后每次开机都会记录 udev 快照 + trace。"
+  echo "请做 10~20 轮 S5/重启（手机保持插着），然后重新运行本脚本查看结果。"
+  exit 0
+fi
+
+# --- 之后运行：报告 ---
+echo "======== 慢启动与当时的 udev 状态 ========"
+for b in 0 -1 -2 -3 -4 -5 -6 -7 -8 -9; do
+  out=$(journalctl --user -b "$b" -u "$U" -o short-iso --no-pager 2>/dev/null)
+  st=$(printf '%s\n' "$out" | grep -m1 "Starting" | awk '{print $1}')
+  en=$(printf '%s\n' "$out" | grep -m1 "Started"  | awk '{print $1}')
+  [ -n "${st:-}" ] && [ -n "${en:-}" ] || continue
+  d=$(( $(date -d "$en" +%s) - $(date -d "$st" +%s) ))
+  printf "boot %-3s %s  %3ss\n" "$b" "${st:5:15}" "$d"
+  if [ "$d" -ge 10 ]; then
+    key=$(date -d "$st" +%Y%m%d-%H%M)
+    f=$(ls "$D"/udev-"$key"*.txt 2>/dev/null | head -1)
+    echo "   >>> 慢启动！当时 udev 快照: ${f:-未找到(时间对不上)}"
+    if [ -n "${f:-}" ]; then
+      grep -B1 -E "ID_GPHOTO2=|ID_MTP_DEVICE=" "$f" | grep -vE "^--$" | sed 's/^/      /'
+    fi
+    echo "   >>> 日志里该次探测对象:"
+    printf '%s\n' "$out" | grep -E "gudev_add_camera|ignoring device" | head -4 | cut -c1-150 | sed 's/^/      /'
+  fi
+done
+echo "======== END ========"
