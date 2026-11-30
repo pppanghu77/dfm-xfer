@@ -1,0 +1,55 @@
+#!/bin/bash
+set -u
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus
+echo "======== KOS 第三轮 $(date '+%F %T') ========"
+echo "!!! 请确认手机已切换到【传输文件/MTP】或【传输照片/PTP】再运行 !!!"
+echo
+echo "--- 1) 手机 udev 属性（设备 + 接口）"
+p=$(for d in /sys/bus/usb/devices/*; do
+      v=$(cat "$d/idVendor" 2>/dev/null)
+      case "$v" in 0bda|1d6b|05e3|1c4f|046d|13d3|31b2|"") continue;; esac
+      echo "$d"
+    done | head -1)
+echo "设备: ${p:-未找到}"
+[ -n "${p:-}" ] && udevadm info -q property -p "$p" 2>/dev/null | grep -E "ID_MODEL=|ID_USB_INTERFACES=|ID_GPHOTO2=|ID_MTP_DEVICE=|GPHOTO2_DRIVER="
+if [ -n "${p:-}" ]; then
+  for i in "$p":1.*; do
+    [ -d "$i" ] || continue
+    echo "接口 $(basename "$i"):"
+    udevadm info -q property -p "$i" 2>/dev/null | grep -E "ID_USB_INTERFACES=|ID_GPHOTO2=|GPHOTO2_DRIVER="
+  done
+fi
+echo
+echo "--- 2) gvfs 1.44 二进制里编进了什么"
+b=$(ls /usr/lib/gvfs/gvfs-gphoto2-volume-monitor /usr/libexec/gvfs-gphoto2-volume-monitor 2>/dev/null | head -1)
+echo "binary=$b"
+if [ -n "$b" ]; then
+  echo "MTP跳过字符串 : $(strings "$b" | grep -c 'ignoring device, is MTP')"
+  echo "usb_device   : $(strings "$b" | grep -c '^usb_device$')"
+  echo "ID_MTP_DEVICE: $(strings "$b" | grep -c 'ID_MTP_DEVICE')"
+  echo "ID_GPHOTO2   : $(strings "$b" | grep -c 'ID_GPHOTO2')"
+fi
+echo
+echo "--- 3) KOS 的 gvfs 补丁/更新记录（gphoto/mtp/volume）"
+zcat /usr/share/doc/gvfs/changelog.Debian.gz 2>/dev/null | grep -iE "gphoto|mtp|volume monitor" | head -8
+echo
+echo "--- 4) 现在创建 GVolumeMonitor 的耗时"
+python3 - <<'PY' 2>&1 | tail -3
+import time
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio
+    t = time.time(); m = Gio.VolumeMonitor.get()
+    print("GVolumeMonitor 创建耗时: %.3f s" % (time.time() - t))
+    print("mounts=%d volumes=%d" % (len(m.get_mounts()), len(m.get_volumes())))
+except Exception as e:
+    print("python-gi 不可用:", e)
+PY
+echo
+echo "--- 5) 本次 boot gphoto2 后端启动记录"
+journalctl --user -b 0 -u gvfs-gphoto2-volume-monitor.service -o short-iso --no-pager 2>/dev/null | grep -E "Starting|Started|Failed" | head -4
+echo "--- 若为空，看 unit 实际启动时间:"
+systemctl --user show gvfs-gphoto2-volume-monitor.service -p ActiveState -p ActiveEnterTimestamp 2>/dev/null
+echo "======== END ========"
