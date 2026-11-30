@@ -1,0 +1,25 @@
+#!/bin/bash
+set -u
+echo "===== udev / 手机配置对比 $(date '+%F %T') ====="
+. /etc/os-release 2>/dev/null; echo "系统: ${PRETTY_NAME:-?}  内核: $(uname -r)"
+echo "udev 版本: $(udevadm --version 2>/dev/null)"
+echo "libudev : $(dpkg -l libudev1 2>/dev/null | awk '/^ii/{print $3}')"
+echo
+for d in /sys/bus/usb/devices/*/; do
+  v=$(cat "$d/idVendor" 2>/dev/null)
+  case "$v" in 0bda|1d6b|05e3|1c4f|046d|13d3|31b2|"") continue;; esac
+  echo "== 设备 $(basename "$d")  $v:$(cat "$d/idProduct" 2>/dev/null)"
+  echo "   ID_MODEL        : $(udevadm info -q property -p "$d" 2>/dev/null | sed -n 's/^ID_MODEL=//p')"
+  echo "   ID_USB_INTERFACES: $(udevadm info -q property -p "$d" 2>/dev/null | sed -n 's/^ID_USB_INTERFACES=//p')"
+  echo "   ID_GPHOTO2      : $(udevadm info -q property -p "$d" 2>/dev/null | sed -n 's/^ID_GPHOTO2=//p')"
+  echo "   ID_MTP_DEVICE   : $(udevadm info -q property -p "$d" 2>/dev/null | sed -n 's/^ID_MTP_DEVICE=//p')"
+  echo "   bNumConfigurations: $(cat "$d/bNumConfigurations" 2>/dev/null)  bConfigurationValue: $(cat "$d/bConfigurationValue" 2>/dev/null)"
+  echo "   接口节点:"
+  for i in "$d":*; do
+    [ -d "$i" ] || continue
+    printf "     %-22s class=%s\n" "$(basename "$i")" "$(udevadm info -q property -p "$i" 2>/dev/null | sed -n 's/^ID_USB_INTERFACE_NUM=//p')"
+  done
+  echo "   当前配置的接口类（lsusb -v）:"
+  lsusb -v -d "$v":$(cat "$d/idProduct" 2>/dev/null) 2>/dev/null | grep -E "bInterfaceClass|bInterfaceSubClass|bInterfaceProtocol" | paste - - - | sed 's/^/     /' | head -6
+done
+echo "===== END ====="
