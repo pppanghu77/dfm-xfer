@@ -1,0 +1,43 @@
+#!/bin/bash
+set -u
+echo "======== UOS/KOS 对比采集 $(date '+%F %T') ========"
+. /etc/os-release 2>/dev/null; echo "系统: ${PRETTY_NAME:-?}  内核: $(uname -r)"
+echo
+echo "--- 1) 包版本"
+dpkg -l gvfs gvfs-daemons gvfs-backends libgphoto2-6 libgphoto2-port12 libmtp9 libmtp-common 2>/dev/null | awk '/^ii/{printf "%s %s\n",$2,$3}'
+echo
+echo "--- 2) gphoto2 后端与 unit 是否存在"
+for f in /usr/lib/gvfs/gvfs-gphoto2-volume-monitor /usr/libexec/gvfs-gphoto2-volume-monitor /usr/lib/systemd/user/gvfs-gphoto2-volume-monitor.service /usr/share/dbus-1/services/org.gtk.vfs.GPhoto2VolumeMonitor.service; do
+  [ -e "$f" ] && echo "有  $f" || echo "无  $f"
+done
+echo
+echo "--- 3) udev 规则文件"
+ls /lib/udev/rules.d /usr/lib/udev/rules.d 2>/dev/null | grep -iE "libgphoto2|libmtp" | sort -u
+echo "--- 规则关键行"
+grep -hE "060101|ID_MTP_DEVICE" /lib/udev/rules.d/*gphoto2* /usr/lib/udev/rules.d/*gphoto2* /lib/udev/rules.d/*mtp* /usr/lib/udev/rules.d/*mtp* 2>/dev/null | head -4 | cut -c1-150
+echo
+echo "--- 4) 二进制里有没有 MTP 跳过逻辑（0=没有）"
+b=/usr/lib/gvfs/gvfs-gphoto2-volume-monitor; [ -e "$b" ] || b=/usr/libexec/gvfs-gphoto2-volume-monitor
+if [ -e "$b" ]; then echo "ignoring-is-MTP 字符串: $(strings "$b" 2>/dev/null | grep -c 'ignoring device, is MTP')"; else echo "后端二进制不存在"; fi
+echo
+echo "--- 5) 手机/外设 udev 属性（请插着同一部手机）"
+for d in /sys/bus/usb/devices/*/; do
+  v=$(cat "$d/idVendor" 2>/dev/null); [ -z "$v" ] && continue
+  case "$v" in 0bda|1d6b|05e3|1c4f|046d|13d3|31b2) continue;; esac
+  printf "%-12s %s:%s  " "$(basename "$d")" "$v" "$(cat "$d/idProduct" 2>/dev/null)"
+  udevadm info -q property -p "$d" 2>/dev/null | grep -E "^(ID_MODEL|ID_GPHOTO2|ID_MTP_DEVICE|ID_USB_INTERFACES)=" | tr '\n' ' '; echo
+done
+echo
+echo "--- 6) 最近 6 次开机 gphoto2 后端启动耗时"
+export XDG_RUNTIME_DIR=/run/user/$(id -u)
+for b in 0 -1 -2 -3 -4 -5; do
+  out=$(journalctl --user -b "$b" -u gvfs-gphoto2-volume-monitor.service -o short-iso --no-pager 2>/dev/null)
+  st=$(printf '%s\n' "$out" | grep -m1 "Starting" | awk '{print $1}')
+  en=$(printf '%s\n' "$out" | grep -m1 "Started"  | awk '{print $1}')
+  if [ -n "${st:-}" ] && [ -n "${en:-}" ]; then
+    echo "boot $b: $(( $(date -d "$en" +%s) - $(date -d "$st" +%s) ))s"
+  else
+    echo "boot $b: 无记录"
+  fi
+done
+echo "======== END ========"
