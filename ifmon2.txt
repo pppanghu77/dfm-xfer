@@ -1,0 +1,38 @@
+#!/bin/bash
+# 盯华为手机(12d1)的 USB 接口随时间的变化：06/01/01(PTP) 是插上就有，还是后来冒出来的
+# 用法：先跑 bash ifmon.txt，再插手机（或开机全程插着）；Ctrl-C 结束。
+echo "== 开始 $(date '+%T')  系统: $(. /etc/os-release 2>/dev/null; echo ${PRETTY_NAME:-unknown}) =="
+echo "   （先启动再插手机，才能抓到 107e 那 10 秒）"
+
+SIG() {
+    local d=$1 o="pid=$(cat "$d/idProduct" 2>/dev/null) cfg=$(cat "$d/bConfigurationValue" 2>/dev/null)/$(cat "$d/bNumConfigurations" 2>/dev/null)"
+    for i in "$d":1.*; do
+        [ -d "$i" ] || continue
+        o+=" |$(basename "$i" | sed 's/.*://')|$(cat "$i/bInterfaceClass" 2>/dev/null)/$(cat "$i/bInterfaceSubClass" 2>/dev/null)/$(cat "$i/bInterfaceProtocol" 2>/dev/null)"
+    done
+    printf '%s' "$o"
+}
+
+declare -A prev
+while :; do
+    seen=""
+    for v in /sys/bus/usb/devices/*/idVendor; do
+        [ "$(cat "$v" 2>/dev/null)" = "12d1" ] || continue
+        d=$(dirname "$v"); k=$(basename "$d"); s=$(SIG "$d"); seen+="$k "
+        if [ "${prev[$k]:-}" = "$s" ]; then continue; fi
+        prev[$k]="$s"
+        bd="$(cat "$d/busnum" 2>/dev/null):$(cat "$d/devnum" 2>/dev/null)"
+        echo
+        echo "[$(date '+%T')] $k (bus $bd) -> $s"
+        echo "   udev: $(udevadm info -q property -p "$d" 2>/dev/null | grep -E 'ID_MODEL=|ID_USB_INTERFACES=|ID_GPHOTO2=|ID_MTP_DEVICE=|GPHOTO2_DRIVER=' | tr '\n' ' ')"
+        echo "   描述符: $(lsusb -v -s "$bd" 2>/dev/null | grep -E 'bNumInterfaces|bInterfaceNumber|bInterfaceClass|bInterfaceSubClass|bInterfaceProtocol' | tr -s ' ' | tr '\n' ' ' | cut -c1-360)"
+        if sudo -n true 2>/dev/null; then
+            echo "   内核: $(sudo dmesg -T 2>/dev/null | grep -E "usb $k: New USB device" | tail -2 | tr '\n' ' ')"
+            echo "   占用: $(sudo fuser /dev/bus/usb/*/* 2>/dev/null | tr '\n' ' ')"
+        fi
+    done
+    for k in "${!prev[@]}"; do
+        case " $seen " in *" $k "*) ;; *) echo "[$(date '+%T')] $k 已移除"; unset "prev[$k]";; esac
+    done
+    sleep 1
+done
