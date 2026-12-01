@@ -1,0 +1,73 @@
+#!/bin/bash
+# 30 秒受控实验：给一个无关 USB 设备临时打上 ID_GPHOTO2=1 + ID_MTP_DEVICE=1，
+# 重启 gvfs 相机卷监视器，看它走"跳过(MTP)"还是"当相机探测"。
+# 结束后自动清理规则并把设备属性恢复。
+# 用法：curl -s <url> | sudo bash [-s -- 设备名]   设备名默认自动挑选非手机的 12d1 设备
+set -u
+RULE=/etc/udev/rules.d/98-usbcap-ab.rules
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+
+# 找桌面用户的总线
+U=$(stat -c %u /run/user/*/bus 2>/dev/null | head -1)
+[ -n "${U:-}" ] || { echo "找不到桌面会话总线，退出"; exit 1; }
+export XDG_RUNTIME_DIR=/run/user/$U
+export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$U/bus
+
+# 选目标设备：优先命令行参数，否则挑一个非手机的 12d1 设备
+DEV=${1:-}
+if [ -z "$DEV" ]; then
+    for d in /sys/bus/usb/devices/*; do
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = 12d1 ] || continue
+        case "$(cat "$d/idProduct" 2>/dev/null)" in 107e|108a) continue;; esac
+        DEV=$(basename "$d"); break
+    done
+fi
+[ -n "$DEV" ] || { echo "没找到可用的非手机 12d1 设备"; exit 1; }
+echo "目标设备: $DEV  pid=$(cat /sys/bus/usb/devices/$DEV/idProduct 2>/dev/null)  桌面用户 uid=$U"
+
+restart_backend() {
+    pkill -f gvfs-gphoto2-volume-monitor 2>/dev/null
+    sleep 1
+    timeout 20 gio mount -l >/dev/null 2>&1 || true
+    sleep 2
+}
+cleanup() {
+    rm -f "$RULE"
+    udevadm control --reload-rules
+    udevadm trigger --action=add "/sys/bus/usb/devices/$DEV" >/dev/null 2>&1
+    sleep 1
+    restart_backend
+    echo "[清理完成] 规则已删、设备属性已重置、相机后端已重启"
+    echo "--- 清理后设备属性（应无 ID_GPHOTO2 / ID_MTP_DEVICE）"
+    udevadm info -q property -p "/sys/bus/usb/devices/$DEV" 2>/dev/null | grep -E "^ID_(GPHOTO2|MTP_DEVICE)=" || echo "    （已清空）"
+}
+trap cleanup EXIT
+
+echo
+echo "=== 第 1 步：不加标记，先看基线（应走探测）"
+restart_backend
+journalctl -b 0 --no-pager 2>/dev/null | grep -E "gudev_add_camera: camera device|ignoring device, is MTP" | tail -3
+
+echo
+echo "=== 第 2 步：给 $DEV 打上 ID_GPHOTO2=1 + ID_MTP_DEVICE=1"
+cat > "$RULE" <<EOF
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", KERNEL=="$DEV", ENV{ID_GPHOTO2}="1", ENV{ID_MTP_DEVICE}="1"
+EOF
+udevadm control --reload-rules
+udevadm trigger --action=change "/sys/bus/usb/devices/$DEV"
+sleep 1
+echo "--- 当前属性"
+udevadm info -q property -p "/sys/bus/usb/devices/$DEV" 2>/dev/null | grep -E "^(ID_GPHOTO2|ID_MTP_DEVICE|DEVNAME)="
+
+echo "--- 重启相机后端，观察它怎么处理"
+restart_backend
+sleep 1
+echo "--- 本次日志摘录"
+journalctl -b 0 --no-pager 2>/dev/null | grep -E "gudev_add_camera|ignoring device, is MTP|Ignoring device" | tail -6
+echo
+echo "=== 判读 ==="
+echo "  出现 'ignoring device, is MTP' -> 跳过逻辑有效"
+echo "  出现 'camera device /dev/bus/usb/...' 指向 $DEV -> 跳过逻辑失效"
+echo
+echo "（3 秒后自动清理）"
+sleep 3
