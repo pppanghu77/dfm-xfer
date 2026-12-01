@@ -1,0 +1,154 @@
+#!/bin/bash
+# 开机自动采集华为(12d1)设备枚举记录 + 属性变化 + 本次 boot 相关日志；开机 3 分钟后自动打包，无人值守
+# 用法：curl -s <url> | sudo bash
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+umask 022
+mkdir -p /run/usbcap /var/log/usbcap; chmod 755 /run/usbcap /var/log/usbcap
+
+cat > /usr/local/sbin/usbcap-event.sh <<'EOS'
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+UD=udevadm; command -v udevadm >/dev/null || UD=/bin/udevadm
+D=/run/usbcap; mkdir -p "$D" 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)
+f="$D/ev-$bid-$(date +%H%M%S)-$$-$(basename "$DEVPATH").log"
+bus=$(cat "/sys$DEVPATH/busnum" 2>/dev/null); dev=$(cat "/sys$DEVPATH/devnum" 2>/dev/null)
+{
+    echo "=== $(date '+%F %T') ACTION=$ACTION DEVPATH=$DEVPATH bus=$bus dev=$dev"
+    echo "--- properties"
+    $UD info -q property -p "/sys$DEVPATH" 2>&1 || echo "udevadm failed"
+    echo "--- udev db (完整，不截断)"
+    cat "/run/udev/data/+usb:$(basename "$DEVPATH")" 2>&1 || echo "no db file"
+    echo "--- interfaces (sysfs 原始描述符)"
+    for i in "/sys$DEVPATH":1.*; do
+        [ -d "$i" ] || continue
+        echo "$(basename "$i"): $(cat "$i/bInterfaceClass" 2>/dev/null)/$(cat "$i/bInterfaceSubClass" 2>/dev/null)/$(cat "$i/bInterfaceProtocol" 2>/dev/null)"
+    done
+    echo "--- descriptor"
+    lsusb -v -s "$bus:$dev" 2>&1 | head -60 || echo "lsusb failed"
+} >"$f" 2>&1
+chmod 644 "$f" 2>/dev/null
+EOS
+chmod 755 /usr/local/sbin/usbcap-event.sh
+
+cat > /etc/udev/rules.d/99-usbcap-12d1.rules <<'EOS'
+# 华为 USB 设备枚举瞬间存档（一次性排查用，查完删本文件即可）
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="12d1", RUN+="/usr/local/sbin/usbcap-event.sh"
+EOS
+
+cat > /usr/local/sbin/usbcap-collect.sh <<'EOS'
+#!/bin/bash
+[ "$(id -u)" = 0 ] || exec sudo bash "$0" "$@"
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+D=/var/log/usbcap; mkdir -p "$D"; chmod 755 "$D"
+cp -a /run/usbcap/. "$D"/ 2>/dev/null
+chmod 644 "$D"/* 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+{
+    echo "########## kernel"
+    journalctl -b -o short-monotonic --no-pager -k
+    echo "########## gvfs/桌面相关"
+    journalctl -b -o short-monotonic --no-pager | grep -iE "gvfs|gphoto|dde-desktop|dde-file-manager|mtp|usb 1-4|udev"
+    echo "########## hwdb 12D1"
+    grep -A2 "v12D1" /lib/udev/hwdb.d/69-libmtp.hwdb 2>/dev/null
+    echo "########## libgphoto2 060101 规则"
+    grep -n "060101" /lib/udev/rules.d/60-libgphoto2-6.rules 2>/dev/null
+    echo "########## 版本"
+    dpkg-query -W -f='${Package} ${Version}\n' libmtp-common libgphoto2-6 gvfs 2>/dev/null
+    echo "########## 启动耗时"
+    systemd-analyze blame 2>/dev/null | head -15
+} >"$D/boot-$bid.log" 2>&1
+chmod 644 "$D/boot-$bid.log" 2>/dev/null
+cd "$D" && tar czf "usbcap-$bid.tgz" $(ls | grep -- "-$bid") 2>/dev/null
+cp -f "usbcap-$bid.tgz" "usbcap-latest.tgz" 2>/dev/null
+chmod 644 usbcap-*.tgz 2>/dev/null
+EOS
+chmod 755 /usr/local/sbin/usbcap-collect.sh
+
+cat > /usr/local/sbin/usbcap-sampler.sh <<'EOS'
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 022
+D=/var/log/usbcap; mkdir -p "$D"; chmod 755 "$D"
+cp -a /run/usbcap/. "$D"/ 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+L="$D/sample-$bid.log"
+: >"$L"; echo "boot_id=$bid boot=$(date '+%F %T')" >>"$L"; chmod 644 "$L"
+timeout 600 udevadm monitor --udev --property --subsystem-match=usb >"$D/udevmonitor-$bid.log" 2>&1 &
+# 开机 3 分钟后先自动打一包（不用等采样结束，也不用人工动手）
+( sleep 180; /usr/local/sbin/usbcap-collect.sh >/dev/null 2>&1 ) &
+declare -A prev
+for _ in $(seq 1 1200); do
+    seen=""
+    for v in /sys/bus/usb/devices/*/idVendor; do
+        [ "$(cat "$v" 2>/dev/null)" = 12d1 ] || continue
+        d=$(dirname "$v"); k=$(basename "$d"); seen+="$k "
+        db=$(grep -E '^E:(ID_MTP_DEVICE|ID_GPHOTO2|ID_USB_INTERFACES|ID_MEDIA_PLAYER|ID_MODEL)=' "/run/udev/data/+usb:$k" 2>/dev/null | sort | tr '\n' ' ')
+        s="pid=$(cat "$d/idProduct" 2>/dev/null) $db"
+        for n in "$d":1.*; do
+            [ -d "$n" ] || continue
+            s+=" |$(basename "$n" | sed 's/.*://')|$(cat "$n/bInterfaceClass" 2>/dev/null)/$(cat "$n/bInterfaceSubClass" 2>/dev/null)/$(cat "$n/bInterfaceProtocol" 2>/dev/null)"
+        done
+        if [ "${prev[$k]:-}" != "$s" ]; then
+            prev[$k]="$s"
+            echo "[$(date +%H:%M:%S)] $k -> $s" >>"$L"
+            echo "--- udev db $k" >>"$L"
+            sed 's/^/    /' "/run/udev/data/+usb:$k" >>"$L" 2>/dev/null
+            echo "--- 占用 $k" >>"$L"
+            fuser -v /dev/bus/usb/*/* >>"$L" 2>&1
+        fi
+    done
+    for k in "${!prev[@]}"; do
+        case " $seen " in *" $k "*) ;; *) echo "[$(date +%H:%M:%S)] $k 已移除" >>"$L"; unset "prev[$k]";; esac
+    done
+    sleep 0.5
+done
+/usr/local/sbin/usbcap-collect.sh >/dev/null 2>&1
+EOS
+chmod 755 /usr/local/sbin/usbcap-sampler.sh
+
+cat > /etc/systemd/system/usbcap-sampler.service <<'EOS'
+[Unit]
+Description=capture Huawei 12d1 usb enumeration at boot
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/usbcap-sampler.sh
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOS
+
+systemctl daemon-reload
+systemctl enable usbcap-sampler.service >/dev/null 2>&1
+udevadm control --reload-rules
+
+echo
+echo "================ 自检 ================"
+t=$(ls -d /sys/bus/usb/devices/usb* 2>/dev/null | head -1)
+if [ -n "$t" ]; then
+    DEVPATH=${t#/sys} ACTION=add /usr/local/sbin/usbcap-event.sh
+    f=$(ls -t /run/usbcap/ev-* 2>/dev/null | head -1)
+    if [ -n "$f" ] && grep -q "ID_MODEL" "$f"; then
+        echo "[OK] 枚举采集可用，样例：$f"
+    else
+        echo "[FAIL] 枚举采集没输出，把下面结果发我："; ls -l /run/usbcap/ 2>&1
+    fi
+else
+    echo "[WARN] 没找到 usb 设备节点，自检跳过"
+fi
+timeout 3 /usr/local/sbin/usbcap-sampler.sh >/dev/null 2>&1
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+if [ -s "/var/log/usbcap/sample-$bid.log" ]; then
+    echo "[OK] 采样器可用"
+else
+    echo "[FAIL] 采样器没写出日志"
+fi
+echo "======================================"
+echo
+echo "之后什么都不用做：每次开机 3 分钟后自动打包到 /var/log/usbcap/usbcap-latest.tgz"
+echo "（权限 644，远程随时去这个路径取即可，不需要挑时间、不需要执行任何命令）"
