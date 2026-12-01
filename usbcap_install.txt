@@ -1,0 +1,103 @@
+#!/bin/bash
+# 一次性安装：开机自动采集华为(12d1)设备的完整枚举记录 + 属性变化 + 本次 boot 的相关日志
+# 用法：curl -s <url> | sudo bash
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+
+mkdir -p /var/log/usbcap
+
+cat > /usr/local/sbin/usbcap-event.sh <<'EOS'
+#!/bin/bash
+D=/var/log/usbcap; mkdir -p "$D"
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+f="$D/ev-$bid-$(date +%H%M%S)-$(basename "$DEVPATH").log"
+bus=$(cat "/sys$DEVPATH/busnum" 2>/dev/null); dev=$(cat "/sys$DEVPATH/devnum" 2>/dev/null)
+{
+    echo "=== $(date '+%F %T') ACTION=$ACTION DEVPATH=$DEVPATH bus=$bus dev=$dev"
+    echo "--- properties"
+    udevadm info -q property -p "/sys$DEVPATH" 2>&1
+    echo "--- udev db"
+    cat "/run/udev/data/+usb:$(basename "$DEVPATH")" 2>&1
+    echo "--- interfaces（sysfs 原始描述符，权威）"
+    for i in "/sys$DEVPATH":1.*; do
+        [ -d "$i" ] || continue
+        echo "$(basename "$i"): $(cat "$i/bInterfaceClass" 2>/dev/null)/$(cat "$i/bInterfaceSubClass" 2>/dev/null)/$(cat "$i/bInterfaceProtocol" 2>/dev/null)"
+    done
+    echo "--- descriptor"
+    lsusb -v -s "$bus:$dev" 2>&1 | head -60
+} >"$f" 2>&1
+EOS
+chmod 755 /usr/local/sbin/usbcap-event.sh
+
+cat > /etc/udev/rules.d/99-usbcap-12d1.rules <<'EOS'
+# 华为设备枚举瞬间存档（一次性排查用，查完删本文件即可）
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="12d1", RUN+="/usr/local/sbin/usbcap-event.sh"
+EOS
+
+cat > /usr/local/sbin/usbcap-sampler.sh <<'EOS'
+#!/bin/bash
+D=/var/log/usbcap; mkdir -p "$D"
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+L="$D/sample-$bid.log"
+: >"$L"; echo "boot_id=$bid boot=$(date '+%F %T')" >>"$L"
+declare -A prev
+for _ in $(seq 1 480); do
+    seen=""
+    for v in /sys/bus/usb/devices/*/idVendor; do
+        [ "$(cat "$v" 2>/dev/null)" = 12d1 ] || continue
+        d=$(dirname "$v"); k=$(basename "$d"); seen+="$k "
+        db=$(grep -E '^E:(ID_MTP_DEVICE|ID_GPHOTO2|ID_USB_INTERFACES|ID_MEDIA_PLAYER|ID_MODEL)=' "/run/udev/data/+usb:$k" 2>/dev/null | sort | tr '\n' ' ')
+        s="pid=$(cat "$d/idProduct" 2>/dev/null) $db"
+        for n in "$d":1.*; do
+            [ -d "$n" ] || continue
+            s+=" |$(basename "$n" | sed 's/.*://')|$(cat "$n/bInterfaceClass" 2>/dev/null)/$(cat "$n/bInterfaceSubClass" 2>/dev/null)/$(cat "$n/bInterfaceProtocol" 2>/dev/null)"
+        done
+        if [ "${prev[$k]:-}" != "$s" ]; then
+            prev[$k]="$s"
+            echo "[$(date +%H:%M:%S)] $k -> $s" >>"$L"
+            echo "--- udev db $k" >>"$L"
+            sed 's/^/    /' "/run/udev/data/+usb:$k" >>"$L" 2>/dev/null
+        fi
+    done
+    for k in "${!prev[@]}"; do
+        case " $seen " in *" $k "*) ;; *) echo "[$(date +%H:%M:%S)] $k 已移除" >>"$L"; unset "prev[$k]";; esac
+    done
+    sleep 0.5
+done
+{
+    echo "########## kernel"
+    journalctl -b -o short-monotonic --no-pager -k
+    echo "########## gvfs/桌面相关"
+    journalctl -b -o short-monotonic --no-pager | grep -iE "gvfs|gphoto|dde-desktop|dde-file-manager|mtp|usb 1-4|udev"
+    echo "########## hwdb 12D1"
+    grep -A2 "v12D1" /lib/udev/hwdb.d/69-libmtp.hwdb 2>/dev/null
+    echo "########## libgphoto2 060101 规则"
+    grep -n "060101" /lib/udev/rules.d/60-libgphoto2-6.rules 2>/dev/null
+    echo "########## 版本"
+    dpkg-query -W -f='${Package} ${Version}\n' libmtp-common libgphoto2-6 gvfs 2>/dev/null
+    echo "########## 启动耗时"
+    systemd-analyze blame 2>/dev/null | head -15
+} >"$D/boot-$bid.log" 2>&1
+tar czf "$D/usbcap-$bid.tgz" -C "$D" $(cd "$D" && ls | grep -- "-$bid")
+EOS
+chmod 755 /usr/local/sbin/usbcap-sampler.sh
+
+cat > /etc/systemd/system/usbcap-sampler.service <<'EOS'
+[Unit]
+Description=capture Huawei 12d1 usb enumeration at boot
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/usbcap-sampler.sh
+
+[Install]
+WantedBy=multi-user.target
+EOS
+
+systemctl daemon-reload
+systemctl enable usbcap-sampler.service >/dev/null 2>&1
+udevadm control --reload-rules
+
+echo "已安装。"
+echo "下一步：重启机器（手机保持插着），等登录后 4 分钟，执行下面这条把结果打出来："
+echo "  sudo ls -l /var/log/usbcap/*.tgz; sudo cat /var/log/usbcap/ev-*.log /var/log/usbcap/sample-*.log"
