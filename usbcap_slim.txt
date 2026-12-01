@@ -1,0 +1,39 @@
+#!/bin/bash
+# 把本次 boot 的关键采集文件打小包并尝试上传，成功则打印链接和 MD5
+# 用法：curl -s <url> | sudo bash
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+D=/var/log/usbcap; mkdir -p "$D"
+cp -a /run/usbcap/. "$D"/ 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+T=/tmp/usbcap-slim-$bid; rm -rf "$T"; mkdir -p "$T"
+cp -a "$D"/ev-*"$bid"* "$D"/sample-"$bid".log "$D"/udevmonitor-"$bid".log "$T"/ 2>/dev/null
+[ -f "$D"/boot-"$bid".log ] && grep -iE "gvfs|gphoto|dde-desktop|dde-file-manager|mtp|usb 1-4|udev" "$D"/boot-"$bid".log >"$T"/journal-grep.txt 2>/dev/null
+dpkg-query -W -f='${Package} ${Version}\n' libmtp-common libgphoto2-6 gvfs >"$T"/versions.txt 2>/dev/null
+lsusb -d 12d1: >"$T"/lsusb.txt 2>&1
+F=/tmp/usbcap-slim-$bid.tgz
+tar czf "$F" -C "$T" . 2>/dev/null
+chmod 644 "$F"
+echo "打包完成：$F ($(stat -c%s "$F") 字节)"
+echo "MD5: $(md5sum "$F" | cut -d' ' -f1)"
+echo
+try() { # $1=名称 $2=命令
+    echo -n "尝试 $1 ... "
+    out=$(timeout 60 bash -c "$2" 2>/dev/null | tr -d '\r')
+    url=$(printf '%s\n' "$out" | grep -oE 'https?://[^ "<]+' | head -1)
+    if [ -n "$url" ]; then
+        echo "成功"
+        echo "URL : $url"
+        echo "MD5 : $(md5sum "$F" | cut -d' ' -f1)"
+        exit 0
+    fi
+    echo "失败"
+}
+try "x0.at"    "curl -sS --max-time 55 -F 'file=@$F' -F 'keep_name=1' https://x0.at"
+try "uguu"     "curl -sS --max-time 55 -F 'files[]=@$F' 'https://uguu.se/upload?output=text'"
+try "tmpfiles" "curl -sS --max-time 55 -F 'file=@$F' https://tmpfiles.org/api/v1/upload"
+try "gofile"   "curl -sS --max-time 55 -F 'file=@$F' https://upload.gofile.io/uploadfile"
+echo
+echo "自动上传都没通。两个办法："
+echo "1) 直接用向日葵把 $F 拷出来发我；"
+echo "2) 把下面三个文件的内容贴给我（都是文本，很小）："
+ls -l "$T"
