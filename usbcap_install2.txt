@@ -1,0 +1,153 @@
+#!/bin/bash
+# 开机自动采集华为(12d1)设备的完整枚举记录 + 属性变化 + 本次 boot 的相关日志
+# 用法：curl -s <url> | sudo bash
+# 特点：① udev 枚举瞬间就落盘（不靠人工掐时间）② 写 /run（早期 tmpfs，/var 没挂也能写）
+#       ③ 装完立即自检，当场告诉你能不能抓到 ④ 一个命令随时打包取值
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+
+mkdir -p /run/usbcap /var/log/usbcap
+
+cat > /usr/local/sbin/usbcap-event.sh <<'EOS'
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+UD=udevadm; command -v udevadm >/dev/null || UD=/bin/udevadm
+D=/run/usbcap; mkdir -p "$D" 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id 2>/dev/null)
+f="$D/ev-$bid-$(date +%H%M%S)-$$-$(basename "$DEVPATH").log"
+bus=$(cat "/sys$DEVPATH/busnum" 2>/dev/null); dev=$(cat "/sys$DEVPATH/devnum" 2>/dev/null)
+{
+    echo "=== $(date '+%F %T') ACTION=$ACTION DEVPATH=$DEVPATH bus=$bus dev=$dev"
+    echo "--- properties"
+    $UD info -q property -p "/sys$DEVPATH" 2>&1 || echo "udevadm failed"
+    echo "--- udev db (完整，不截断)"
+    cat "/run/udev/data/+usb:$(basename "$DEVPATH")" 2>&1 || echo "no db file"
+    echo "--- interfaces (sysfs 原始描述符)"
+    for i in "/sys$DEVPATH":1.*; do
+        [ -d "$i" ] || continue
+        echo "$(basename "$i"): $(cat "$i/bInterfaceClass" 2>/dev/null)/$(cat "$i/bInterfaceSubClass" 2>/dev/null)/$(cat "$i/bInterfaceProtocol" 2>/dev/null)"
+    done
+    echo "--- descriptor"
+    lsusb -v -s "$bus:$dev" 2>&1 | head -60 || echo "lsusb failed"
+} >"$f" 2>&1
+EOS
+chmod 755 /usr/local/sbin/usbcap-event.sh
+
+cat > /etc/udev/rules.d/99-usbcap-12d1.rules <<'EOS'
+# 华为 USB 设备枚举瞬间存档（一次性排查用，查完删本文件即可）
+ACTION=="add", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="12d1", RUN+="/usr/local/sbin/usbcap-event.sh"
+EOS
+
+cat > /usr/local/sbin/usbcap-collect.sh <<'EOS'
+#!/bin/bash
+# 随时打包本次 boot 的采集结果：/root/usbcap-<boot>.tgz
+[ "$(id -u)" = 0 ] || exec sudo bash "$0" "$@"
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+D=/var/log/usbcap; mkdir -p "$D"
+cp -a /run/usbcap/. "$D"/ 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+{
+    echo "########## kernel"
+    journalctl -b -o short-monotonic --no-pager -k
+    echo "########## gvfs/桌面相关"
+    journalctl -b -o short-monotonic --no-pager | grep -iE "gvfs|gphoto|dde-desktop|dde-file-manager|mtp|usb 1-4|udev"
+    echo "########## hwdb 12D1"
+    grep -A2 "v12D1" /lib/udev/hwdb.d/69-libmtp.hwdb 2>/dev/null
+    echo "########## libgphoto2 060101 规则"
+    grep -n "060101" /lib/udev/rules.d/60-libgphoto2-6.rules 2>/dev/null
+    echo "########## 版本"
+    dpkg-query -W -f='${Package} ${Version}\n' libmtp-common libgphoto2-6 gvfs 2>/dev/null
+    echo "########## 启动耗时"
+    systemd-analyze blame 2>/dev/null | head -15
+} >"$D/boot-$bid.log" 2>&1
+cd "$D" && tar czf "/root/usbcap-$bid.tgz" $(ls | grep -- "-$bid") 2>/dev/null
+echo "已打包：/root/usbcap-$bid.tgz"
+echo "关键文件："
+ls -l "$D"/ev-*"$bid"* "$D"/sample-"$bid".log "$D"/boot-"$bid".log 2>/dev/null
+EOS
+chmod 755 /usr/local/sbin/usbcap-collect.sh
+
+cat > /usr/local/sbin/usbcap-sampler.sh <<'EOS'
+#!/bin/bash
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+D=/var/log/usbcap; mkdir -p "$D"
+cp -a /run/usbcap/. "$D"/ 2>/dev/null
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+L="$D/sample-$bid.log"
+: >"$L"; echo "boot_id=$bid boot=$(date '+%F %T')" >>"$L"
+timeout 600 udevadm monitor --udev --property --subsystem-match=usb >"$D/udevmonitor-$bid.log" 2>&1 &
+declare -A prev
+for _ in $(seq 1 1200); do
+    seen=""
+    for v in /sys/bus/usb/devices/*/idVendor; do
+        [ "$(cat "$v" 2>/dev/null)" = 12d1 ] || continue
+        d=$(dirname "$v"); k=$(basename "$d"); seen+="$k "
+        db=$(grep -E '^E:(ID_MTP_DEVICE|ID_GPHOTO2|ID_USB_INTERFACES|ID_MEDIA_PLAYER|ID_MODEL)=' "/run/udev/data/+usb:$k" 2>/dev/null | sort | tr '\n' ' ')
+        s="pid=$(cat "$d/idProduct" 2>/dev/null) $db"
+        for n in "$d":1.*; do
+            [ -d "$n" ] || continue
+            s+=" |$(basename "$n" | sed 's/.*://')|$(cat "$n/bInterfaceClass" 2>/dev/null)/$(cat "$n/bInterfaceSubClass" 2>/dev/null)/$(cat "$n/bInterfaceProtocol" 2>/dev/null)"
+        done
+        if [ "${prev[$k]:-}" != "$s" ]; then
+            prev[$k]="$s"
+            echo "[$(date +%H:%M:%S)] $k -> $s" >>"$L"
+            echo "--- udev db $k" >>"$L"
+            sed 's/^/    /' "/run/udev/data/+usb:$k" >>"$L" 2>/dev/null
+            echo "--- 占用 $k" >>"$L"
+            fuser -v /dev/bus/usb/*/* >>"$L" 2>&1
+        fi
+    done
+    for k in "${!prev[@]}"; do
+        case " $seen " in *" $k "*) ;; *) echo "[$(date +%H:%M:%S)] $k 已移除" >>"$L"; unset "prev[$k]";; esac
+    done
+    sleep 0.5
+done
+/usr/local/sbin/usbcap-collect.sh >/dev/null 2>&1
+EOS
+chmod 755 /usr/local/sbin/usbcap-sampler.sh
+
+cat > /etc/systemd/system/usbcap-sampler.service <<'EOS'
+[Unit]
+Description=capture Huawei 12d1 usb enumeration at boot
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/usbcap-sampler.sh
+TimeoutStopSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOS
+
+systemctl daemon-reload
+systemctl enable usbcap-sampler.service >/dev/null 2>&1
+udevadm control --reload-rules
+
+echo
+echo "================ 自检 ================"
+t=$(ls -d /sys/bus/usb/devices/usb* 2>/dev/null | head -1)
+if [ -n "$t" ]; then
+    DEVPATH=${t#/sys} ACTION=add /usr/local/sbin/usbcap-event.sh
+    f=$(ls -t /run/usbcap/ev-* 2>/dev/null | head -1)
+    if [ -n "$f" ] && grep -q "ID_MODEL" "$f"; then
+        echo "[OK] 枚举采集可用，样例：$f"
+        grep -E "ID_VENDOR_ID|ID_MODEL=|ID_USB_INTERFACES" "$f" | sed 's/^/     /'
+    else
+        echo "[FAIL] 枚举采集没输出，请把下面这条结果发我："
+        ls -l /run/usbcap/ 2>&1
+    fi
+else
+    echo "[WARN] 没找到 usb 设备节点，自检跳过"
+fi
+if timeout 3 /usr/local/sbin/usbcap-sampler.sh >/dev/null 2>&1; then :; fi
+bid=$(cut -c1-8 /proc/sys/kernel/random/boot_id)
+if [ -s "/var/log/usbcap/sample-$bid.log" ]; then
+    echo "[OK] 采样器可用（/var/log/usbcap/sample-$bid.log 已写入）"
+else
+    echo "[FAIL] 采样器没写出日志"
+fi
+echo "======================================"
+echo
+echo "下一步：重启（手机保持插着），正常用到出现卡顿；然后随时执行："
+echo "  sudo /usr/local/sbin/usbcap-collect.sh"
+echo "它会打印 /root/usbcap-<boot>.tgz 和三个关键文件，把那个 tgz 或三个文件内容发我。"
