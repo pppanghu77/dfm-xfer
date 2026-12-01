@@ -1,0 +1,38 @@
+#!/bin/bash
+# KOS 侧对照检查：libmtp 是否还带 12D1:107E 静态标记、gvfs 跳过逻辑、历史启动里手机是否以 107e 出现
+# 用法：curl -s <url> | bash       （不需要 sudo；读历史日志需要 sudo，有就自动用）
+echo "==== $(date '+%F %T')  $(. /etc/os-release 2>/dev/null; echo ${PRETTY_NAME:-unknown}) ===="
+echo "--- 1) 版本"
+(dpkg-query -W -f='${Package} ${Version}\n' libmtp-common libmtp9 gvfs libgphoto2-6 2>/dev/null) || \
+(rpm -q --qf '%{NAME} %{VERSION}-%{RELEASE}\n' libmtp gvfs libgphoto2 2>/dev/null)
+echo
+echo "--- 2) libmtp hwdb 里华为 12D1 的静态标记"
+f=$(ls /usr/lib/udev/hwdb.d/69-libmtp.hwdb /lib/udev/hwdb.d/69-libmtp.hwdb 2>/dev/null | head -1)
+echo "文件: ${f:-未找到}"
+if [ -n "$f" ]; then
+    echo "华为条目数: $(grep -c 'v12D1' "$f")"
+    echo "107E 标记  : $(grep -c 'v12D1p107E' "$f")"
+    echo "108A 标记  : $(grep -c 'v12D1p108A' "$f")"
+fi
+echo
+echo "--- 3) gvfs 的 MTP 跳过逻辑是否编进二进制"
+b=$(ls /usr/lib/gvfs/gvfs-gphoto2-volume-monitor /usr/libexec/gvfs/gvfs-gphoto2-volume-monitor /usr/lib64/gvfs/gvfs-gphoto2-volume-monitor 2>/dev/null | head -1)
+echo "binary: ${b:-未找到}"
+[ -n "$b" ] && echo "跳过代码 hit: $(strings "$b" | grep -c 'ignoring device, is MTP')  MTP属性 hit: $(strings "$b" | grep -c 'ID_MTP_DEVICE')"
+echo
+echo "--- 4) 历史启动里手机是否以 107e 出现过（最近 8 次 boot）"
+SUDO=""
+sudo -n true 2>/dev/null && SUDO=sudo
+echo "boot 列表（最近 8 条）:"
+$SUDO journalctl --list-boots --no-pager 2>/dev/null | tail -8 | sed 's/^/    /'
+for n in 0 -1 -2 -3 -4 -5 -6 -7; do
+    out=$($SUDO journalctl -b "$n" -k --no-pager -o short-monotonic 2>/dev/null | grep -E "idVendor=12d1, idProduct=(107e|108a)" | head -4)
+    [ -n "$out" ] && { echo "  boot $n:"; echo "$out" | sed 's/^/      /'; }
+done
+echo
+echo "--- 5) 历史启动里 gvfs 相机探测的后端启动耗时（最近 4 次 boot）"
+for n in 0 -1 -2 -3; do
+    out=$($SUDO journalctl -b "$n" --no-pager -o short-monotonic 2>/dev/null | grep -iE "digital camera|gudev_add_camera|ignoring device, is MTP" | head -8)
+    [ -n "$out" ] && { echo "  boot $n:"; echo "$out" | sed 's/^/      /'; }
+done
+echo "==== END ===="
