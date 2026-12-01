@@ -1,0 +1,31 @@
+#!/bin/bash
+# 临时验证（也是候选修法）：给 12D1:107E 在 udev 层直接补上 ID_MTP_DEVICE=1（恢复被删的静态标记）
+# 观察点：重启后 gvfs-gphoto2 是否还探测该手机、开机是否还卡 24 秒
+# 用法：curl -s <url> | sudo bash          安装
+#       curl -s <url> | sudo bash remove   卸载
+[ "$(id -u)" = 0 ] || { echo "请用 sudo 运行"; exit 1; }
+R=/etc/udev/rules.d/55-mtp-huawei-107e.rules
+
+if [ "${1:-}" = "remove" ]; then
+    rm -f "$R"
+    udevadm control --reload-rules
+    echo "已删除 $R 并重载规则。下次启动恢复原状。"
+    exit 0
+fi
+
+cat > "$R" <<'EOS'
+# 临时验证：华为 12D1:107E 一律按 MTP 处理（等价于恢复被删的 libmtp 静态标记）
+# 目的：让 gvfs 的相机监视器跳过它，避免开机被 24 秒探测拖住
+ACTION=="add|change", SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{idVendor}=="12d1", ATTRS{idProduct}=="107e", ENV{ID_MTP_DEVICE}="1", ENV{ID_MEDIA_PLAYER}="1", SYMLINK+="libmtp-huawei-%k"
+EOS
+udevadm control --reload-rules
+echo "已安装：$R"
+echo "内容："
+sed 's/^/    /' "$R"
+echo
+echo "现在：重启（手机插着）。开机 3 分钟后看 /var/log/usbcap/usbcap-latest.tgz 里："
+echo "  - 设备 db 里是否出现 ID_MTP_DEVICE=1"
+echo "  - gvfs-gphoto2 是否还打 'camera device'（不该再打）"
+echo "  - GPhoto2 监视器注册耗时（应毫秒级）"
+echo
+echo "卸载：curl -s <url> | sudo bash -s -- remove"
