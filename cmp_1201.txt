@@ -1,0 +1,35 @@
+#!/bin/bash
+# 12-01 对照检查：libmtp 的 MTP 静态标记 / libgphoto2 的 PTP 规则 / 华为手机当前 PID 与 udev 属性
+# 用法：bash cmp_1201.txt   （不需要 sudo；手机插着更好，没插也能跑静态部分）
+echo "==== $(date '+%F %T')  $(. /etc/os-release 2>/dev/null; echo ${PRETTY_NAME:-unknown}) ===="
+f=$(ls /usr/lib/udev/hwdb.d/69-libmtp.hwdb /lib/udev/hwdb.d/69-libmtp.hwdb 2>/dev/null | head -1)
+r=$(ls /usr/lib/udev/rules.d/60-libgphoto2-6.rules /lib/udev/rules.d/60-libgphoto2-6.rules 2>/dev/null | head -1)
+b=$(ls /usr/lib/gvfs/gvfs-gphoto2-volume-monitor /usr/libexec/gvfs-gphoto2-volume-monitor 2>/dev/null | head -1)
+
+echo "libmtp     : $(dpkg-query -W -f='${Version}' libmtp-common 2>/dev/null)  hwdb文件=${f:-未找到}"
+echo "             华为条目=$(grep -c 'v12D1' "$f" 2>/dev/null)  107E标记=$(grep -c 'v12D1p107E' "$f" 2>/dev/null)  108A标记=$(grep -c 'v12D1p108A' "$f" 2>/dev/null)"
+echo "libgphoto2 : $(dpkg-query -W -f='${Version}' libgphoto2-6 2>/dev/null)  060101规则=$(grep -c '060101' "$r" 2>/dev/null)  规则文件=${r:-未找到}"
+echo "gvfs       : $(dpkg-query -W -f='${Version}' gvfs 2>/dev/null)  MTP跳过串=$(strings "$b" 2>/dev/null | grep -c 'ignoring device, is MTP')"
+
+echo "--- 华为手机（idVendor=12d1）"
+found=0
+for d in /sys/bus/usb/devices/*/idVendor; do
+    [ "$(cat "$d" 2>/dev/null)" = "12d1" ] || continue
+    p=$(dirname "$d"); found=1
+    echo "设备 $(basename "$p"): idProduct=$(cat "$p/idProduct" 2>/dev/null)"
+    udevadm info -q property -p "$p" 2>/dev/null \
+        | grep -E "ID_MODEL=|ID_USB_INTERFACES=|ID_GPHOTO2=|ID_MTP_DEVICE=|GPHOTO2_DRIVER=" | sed 's/^/  /'
+    for i in "$p":1.*; do
+        [ -d "$i" ] || continue
+        echo "  接口 $(basename "$i"):"
+        udevadm info -q property -p "$i" 2>/dev/null \
+            | grep -E "ID_USB_INTERFACES=|ID_GPHOTO2=|ID_MTP_DEVICE=|GPHOTO2_DRIVER=" | sed 's/^/    /'
+    done
+done
+[ "$found" = 1 ] || echo "未插华为手机（静态配置部分照样有效）"
+
+echo "--- 现在创建一次 GVolumeMonitor 的耗时（现在不卡就会是毫秒级）"
+XDG_RUNTIME_DIR=/run/user/$(id -u) DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$(id -u)/bus \
+python3 -c 'import time,gi;gi.require_version("Gio","2.0");from gi.repository import Gio
+t=time.time();m=Gio.VolumeMonitor.get();print("  %.3fs mounts=%d volumes=%d"%(time.time()-t,len(m.get_mounts()),len(m.get_volumes())))' 2>&1 | tail -1
+echo "==== END ===="
